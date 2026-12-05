@@ -209,9 +209,9 @@ REDIS_PASSWORD__FILE=/run/secrets/jikan_redis_password
 DB_CONNECTION=mongodb
 DB_HOST=jikan_ferretdb
 DB_DATABASE=jikan
-DB_USERNAME__FILE=/run/secrets/jikan_db_username
 DB_ADMIN=admin
-DB_PASSWORD__FILE=/run/secrets/jikan_db_password
+DB_USERNAME__FILE=/run/secrets/jikan_db_app_username
+DB_PASSWORD__FILE=/run/secrets/jikan_db_app_password
 SCOUT_DRIVER=typesense
 SCOUT_QUEUE=false
 TYPESENSE_HOST=jikan_typesense
@@ -401,10 +401,27 @@ echo "Creating MongoDB indexes via FerretDB..."
 
 # Compose prefixes network names with the project name; look it up instead.
 JIKAN_DB_NET="$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}' jikan_ferretdb)"
-docker run --rm --network "$JIKAN_DB_NET" \
-  -v "$PWD/jikan-indexes.js:/idx.js:ro" \
+ADMIN_PW="$(cat secrets/db_password.txt)"
+APP_PW="$(openssl rand -hex 24)"
+
+cat > /tmp/create-user.js <<EOF
+db.getSiblingDB("jikan").createUser({
+  user: "jikanapp",
+  pwd: "$APP_PW",
+  roles: [
+    { role: "clusterAdmin", db: "admin" },
+    { role: "readWriteAnyDatabase", db: "admin" }
+  ]
+})
+EOF
+
+docker run --rm --network "$JIKAN_DB_NET" -v /tmp/create-user.js:/c.js:ro \
   docker.io/mongo:6.0 \
-  mongosh "mongodb://jikan:$(cat secrets/db_password.txt)@jikan_ferretdb:27017/jikan?authSource=admin" /idx.js
+  mongosh "mongodb://jikan:$ADMIN_PW@jikan_ferretdb:27017/admin?authSource=admin" --quiet /c.js
+
+printf '%s' 'jikanapp' > secrets/db_app_username.txt
+printf '%s' "$APP_PW"   > secrets/db_app_password.txt
+chmod 644 secrets/db_app_username.txt secrets/db_app_password.txt
 
 # ---------------------------------------------------------------------------
 # 10. Kick off initial seeding in the background (producers alone scrapes
