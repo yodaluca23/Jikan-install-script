@@ -210,7 +210,7 @@ DB_CONNECTION=mongodb
 DB_HOST=jikan_ferretdb
 DB_DATABASE=jikan
 DB_USERNAME__FILE=/run/secrets/jikan_db_username
-DB_ADMIN__FILE=/run/secrets/jikan_db_username
+DB_ADMIN=admin
 DB_PASSWORD__FILE=/run/secrets/jikan_db_password
 SCOUT_DRIVER=typesense
 SCOUT_QUEUE=false
@@ -231,7 +231,6 @@ EOF
 #    NOTE: POSTGRES_DB must stay "postgres". DocumentDB depends on pg_cron,
 #    which can only be installed into the postgres database.
 # ---------------------------------------------------------------------------
-export JIKAN_NET="$NET_NAME"
 cat > compose.yaml << EOF
 secrets:
   jikan_db_username:       { file: ./secrets/db_username.txt }
@@ -244,7 +243,7 @@ networks:
     driver: bridge
   shared:
     external: true
-    name: \${JIKAN_NET}
+    name: $NET_NAME
 
 services:
   jikan_rest:
