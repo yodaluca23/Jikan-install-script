@@ -89,8 +89,8 @@ done
 printf 'FERRETDB_POSTGRESQL_URL=postgres://jikan:%s@jikan_postgres:5432/postgres\n' \
   "$(cat secrets/db_password.txt)" > secrets/ferretdb.env
 
-chmod 700 secrets
-chmod 600 secrets/*.txt secrets/ferretdb.env
+chown 10001:10001 secrets/*.txt
+chmod 400 secrets/*.txt
 
 # ---------------------------------------------------------------------------
 # 3. Write RepositoryQuery.php (RoadRunner memoised-builder patch)
