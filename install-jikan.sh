@@ -5,6 +5,9 @@
 # Self-hosted Jikan (MyAnimeList API) stack installer, wired for use as the
 # JIKAN_API_BASE backend for aiometadata (https://github.com/cedya77/aiometadata).
 #
+# Storage: FerretDB 2.7 (MongoDB wire protocol) on PostgreSQL 15 + DocumentDB,
+# replacing the previous single mongod container.
+#
 # Run this from an empty directory you create yourself, e.g.:
 #   mkdir jikan && cd jikan && curl -O .../install-jikan.sh && bash install-jikan.sh
 #
@@ -55,6 +58,10 @@ fi
 
 # ---------------------------------------------------------------------------
 # 2. Generate secrets (idempotent — won't clobber existing ones on rerun)
+#
+#    FerretDB stores no users of its own: the app authenticates against
+#    PostgreSQL, so there is exactly one credential pair now. The old
+#    admin/app split (jikanadmin + jikan) is gone.
 # ---------------------------------------------------------------------------
 mkdir -p secrets
 gen_secret() {
@@ -66,12 +73,24 @@ gen_secret() {
 }
 
 gen_secret "db_username.txt" "jikan"
-gen_secret "db_admin_username.txt" "jikanadmin"
 [ -f secrets/db_password.txt ]       || openssl rand -hex 24 | tr -d '\n' > secrets/db_password.txt
-[ -f secrets/db_admin_password.txt ] || openssl rand -hex 24 | tr -d '\n' > secrets/db_admin_password.txt
 [ -f secrets/redis_password.txt ]    || openssl rand -hex 24 | tr -d '\n' > secrets/redis_password.txt
 [ -f secrets/typesense_api_key.txt ] || openssl rand -hex 24 | tr -d '\n' > secrets/typesense_api_key.txt
-chmod 644 secrets/*.txt
+
+# Pre-existing files from the mongod-based installer are now unused.
+for stale in secrets/db_admin_username.txt secrets/db_admin_password.txt; do
+  [ -f "$stale" ] && { rm -f "$stale"; echo "removed unused $stale"; }
+done
+
+## FERRETDB: the connection URL must carry the password in plaintext (no
+## *_FILE support, and the image is distroless), so it lives in an env file
+## rather than in compose.yaml. Regenerated every run; the password file
+## itself is preserved, so this stays consistent with an initialised cluster.
+printf 'FERRETDB_POSTGRESQL_URL=postgres://jikan:%s@jikan_postgres:5432/postgres\n' \
+  "$(cat secrets/db_password.txt)" > secrets/ferretdb.env
+
+chmod 700 secrets
+chmod 600 secrets/*.txt secrets/ferretdb.env
 
 # ---------------------------------------------------------------------------
 # 3. Write RepositoryQuery.php (RoadRunner memoised-builder patch)
@@ -119,40 +138,19 @@ COPY RepositoryQuery.php /app/app/Support/RepositoryQuery.php
 EOF
 
 # ---------------------------------------------------------------------------
-# 5. Write mongo-init.js (creates app user + indexes on first boot)
-# ---------------------------------------------------------------------------
-cat > mongo-init.js << 'EOF'
-const userToCreate = cat('/run/secrets/jikan_db_username').trim();
-const userPassword = cat('/run/secrets/jikan_db_password').trim();
-db = db.getSiblingDB("admin");
-db.createUser({ user: userToCreate, pwd: userPassword, roles: [{ role: "readWrite", db: "jikan" }] });
-db = db.getSiblingDB("jikan");
-db.createUser({ user: userToCreate, pwd: userPassword, roles: [{ role: "readWrite", db: "jikan" }] });
-
-// Mirrors database/migrations/2022_12_04_210448_squash.php.
-const fields = [
-  "aired", "airing", "episodes", "members", "favorites", "popularity", "rank",
-  "rating", "score", "scored_by", "status", "type", "source",
-  "title", "title_english", "title_japanese", "title_synonyms",
-  "demographics.mal_id", "explicit_genres.mal_id", "genres.mal_id",
-  "licensors.mal_id", "producers.mal_id", "studios.mal_id", "themes.mal_id",
-  "aired.from", "aired.to",
-];
-fields.forEach(f => db.anime.createIndex({ [f]: 1 }, { name: f }));
-db.anime.createIndex({ mal_id: 1 }, { name: "mal_id", unique: true });
-db.anime.createIndex(
-  { title: "text", title_japanese: "text" },
-  { name: "search", weights: { title: 50, title_japanese: 5 } }
-);
-print("anime indexes created: " + db.anime.getIndexes().length);
-EOF
-
-# ---------------------------------------------------------------------------
-# 6. Write jikan-indexes.js / jikan-dedupe.js (manual-repair helpers, kept
-#    around in case the mongo data dir was ever non-empty on first boot)
+# 5. Write jikan-indexes.js / jikan-dedupe.js
+#
+#    These replace mongo-init.js. That file did two jobs: it created the app
+#    user (obsolete — POSTGRES_USER is now the credential) and it built the
+#    indexes (still required, but it can no longer run from
+#    /docker-entrypoint-initdb.d, which is PostgreSQL-only now).
+#
+#    Index creation is applied by this script after the stack is healthy,
+#    before seeding, so the unique mal_id index is in place first.
 # ---------------------------------------------------------------------------
 cat > jikan-indexes.js << 'EOF'
 // Mirrors database/migrations/2022_12_04_210448_squash.php. Safe to re-run.
+// Run with: mongosh "<uri>/jikan?authSource=admin" jikan-indexes.js
 const d = db.getSiblingDB("jikan");
 const fields = [
   "aired", "airing", "episodes", "members", "favorites", "popularity", "rank",
@@ -162,6 +160,13 @@ const fields = [
   "licensors.mal_id", "producers.mal_id", "studios.mal_id", "themes.mal_id",
   "aired.from", "aired.to",
 ];
+
+// FerretDB creates the collection implicitly on index creation, but a missing
+// namespace during a restore can surface as an error; make it explicit.
+if (!d.getCollectionNames().includes("anime")) {
+  d.createCollection("anime");
+}
+
 fields.forEach(f => d.anime.createIndex({ [f]: 1 }, { name: f }));
 try {
   d.anime.createIndex({ mal_id: 1 }, { name: "mal_id", unique: true });
@@ -189,7 +194,7 @@ print("anime indexes: " + d.anime.getIndexes().length);
 EOF
 
 # ---------------------------------------------------------------------------
-# 7. Write .env.compose
+# 6. Write .env.compose
 # ---------------------------------------------------------------------------
 cat > .env.compose << 'EOF'
 APP_DEBUG=false
@@ -202,7 +207,7 @@ CACHE_DRIVER=redis
 REDIS_HOST=jikan_redis
 REDIS_PASSWORD__FILE=/run/secrets/jikan_redis_password
 DB_CONNECTION=mongodb
-DB_HOST=jikan_mongo
+DB_HOST=jikan_ferretdb
 DB_DATABASE=jikan
 DB_USERNAME__FILE=/run/secrets/jikan_db_username
 DB_ADMIN__FILE=/run/secrets/jikan_db_username
@@ -219,17 +224,18 @@ MAX_RESULTS_PER_PAGE=50
 EOF
 
 # ---------------------------------------------------------------------------
-# 8. Write compose.yaml — jikan_rest joins BOTH the internal network (to talk
-#    to its own mongo/redis/typesense) and the external shared network (so
+# 7. Write compose.yaml — jikan_rest joins BOTH the internal network (to talk
+#    to its own database/redis/typesense) and the external shared network (so
 #    aiometadata can reach it by container name).
+#
+#    NOTE: POSTGRES_DB must stay "postgres". DocumentDB depends on pg_cron,
+#    which can only be installed into the postgres database.
 # ---------------------------------------------------------------------------
 export JIKAN_NET="$NET_NAME"
 cat > compose.yaml << EOF
 secrets:
   jikan_db_username:       { file: ./secrets/db_username.txt }
   jikan_db_password:       { file: ./secrets/db_password.txt }
-  jikan_db_admin_username: { file: ./secrets/db_admin_username.txt }
-  jikan_db_admin_password: { file: ./secrets/db_admin_password.txt }
   jikan_redis_password:    { file: ./secrets/redis_password.txt }
   jikan_typesense_api_key: { file: ./secrets/typesense_api_key.txt }
 
@@ -238,7 +244,7 @@ networks:
     driver: bridge
   shared:
     external: true
-    name: ${JIKAN_NET}
+    name: \${JIKAN_NET}
 
 services:
   jikan_rest:
@@ -260,31 +266,43 @@ services:
       retries: 5
       start_period: 30s
     depends_on:
-      jikan_mongo:     { condition: service_healthy }
+      jikan_ferretdb:  { condition: service_healthy }
       jikan_redis:     { condition: service_healthy }
       jikan_typesense: { condition: service_started }
 
-  jikan_mongo:
-    image: docker.io/mongo:4.4.18
-    container_name: jikan_mongo
-    hostname: jikan_mongo
+  jikan_postgres:
+    image: ghcr.io/ferretdb/postgres-documentdb:15-0.107.0-ferretdb-2.7.0
+    container_name: jikan_postgres
+    hostname: jikan_postgres
     restart: unless-stopped
-    command: "--wiredTigerCacheSizeGB 0.5"
-    secrets: [ jikan_db_username, jikan_db_password, jikan_db_admin_username, jikan_db_admin_password ]
+    command: "-c shared_buffers=256MB -c max_connections=100"
+    secrets: [ jikan_db_password ]
     networks: [ jikan_internal ]
     environment:
-      MONGO_INITDB_ROOT_USERNAME_FILE: /run/secrets/jikan_db_admin_username
-      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/jikan_db_admin_password
-      MONGO_INITDB_DATABASE: jikan_admin
+      POSTGRES_USER: jikan
+      POSTGRES_PASSWORD_FILE: /run/secrets/jikan_db_password
+      POSTGRES_DB: postgres
     volumes:
-      - ./data/mongo:/data/db
-      - ./mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+      - ./data/postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "mongo mongodb://127.0.0.1:27017 --quiet --eval 'db.runCommand({ ping: 1 }).ok'"]
+      test: ["CMD-SHELL", "pg_isready -U jikan -d postgres"]
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 60s
+      start_period: 120s
+
+  jikan_ferretdb:
+    image: ghcr.io/ferretdb/ferretdb:2.7.0
+    container_name: jikan_ferretdb
+    hostname: jikan_ferretdb
+    restart: unless-stopped
+    networks: [ jikan_internal ]
+    env_file: [ ./secrets/ferretdb.env ]
+    environment:
+      FERRETDB_TELEMETRY: disable
+    depends_on:
+      jikan_postgres:
+        condition: service_healthy
 
   jikan_redis:
     image: docker.io/redis:6-alpine
@@ -315,29 +333,76 @@ services:
       - ./data/typesense:/data
 EOF
 
-mkdir -p data/mongo data/redis data/typesense
+mkdir -p data/postgres data/redis data/typesense
+
+## FERRETDB: a WiredTiger data directory cannot be read by PostgreSQL. If one
+## is present, stop before touching anything so the operator can dump it first.
+if [ -d data/mongo ] && [ -n "$(ls -A data/mongo 2>/dev/null)" ]; then
+  cat << 'MSG'
+Found an existing MongoDB data directory at ./data/mongo.
+
+PostgreSQL cannot read WiredTiger files, so this data must be exported first:
+
+  1. Bring the old database up on its own (old compose block, or):
+       docker run -d --name jikan_mongo_migrate -p 27017:27017 \
+         -v "$PWD/data/mongo:/data/db" docker.io/mongo:4.4.18
+  2. Dump it:
+       docker run --rm --network host -v "$PWD:/dump" docker.io/mongo:4.4.18 \
+         mongodump --uri "mongodb://<user>:<pass>@127.0.0.1:27017/jikan" --out /dump/dump
+  3. Re-run this installer, then restore WITHOUT indexes:
+       docker run --rm --network jikan_internal -v "$PWD:/dump" docker.io/mongo:6.0 \
+         mongorestore --uri "mongodb://jikan:<pass>@jikan_ferretdb:27017/jikan?authSource=admin" \
+         --noIndexRestore /dump/dump
+  4. Apply indexes:
+       docker run --rm --network jikan_internal -v "$PWD/jikan-indexes.js:/idx.js:ro" \
+         docker.io/mongo:6.0 \
+         mongosh "mongodb://jikan:<pass>@jikan_ferretdb:27017/jikan?authSource=admin" /idx.js
+
+Indexes are skipped during restore because MongoDB 5.0+ dumps carry per-index
+collation that FerretDB rejects, and text indexes must be version 2.
+MSG
+  exit 1
+fi
+
+# A container from the mongod-based install would otherwise linger as an orphan.
+if docker container inspect jikan_mongo >/dev/null 2>&1; then
+  echo "Removing the previous jikan_mongo container (its data dir is untouched)."
+  docker rm -f jikan_mongo >/dev/null
+fi
 
 # ---------------------------------------------------------------------------
-# 9. Build and start
+# 8. Build and start
 # ---------------------------------------------------------------------------
 echo
 echo "Building and starting the Jikan stack..."
 docker compose build jikan_rest
-docker compose up -d
+docker compose up -d --remove-orphans
 
 echo
 echo "Waiting for jikan_rest to become healthy..."
-for i in $(seq 1 30); do
+status="starting"
+for i in $(seq 1 40); do
   status="$(docker inspect -f '{{.State.Health.Status}}' jikan_rest 2>/dev/null || echo starting)"
   [ "$status" = "healthy" ] && break
   sleep 5
 done
 
 if [ "$status" != "healthy" ]; then
-  echo "jikan_rest did not report healthy yet — check 'docker compose logs jikan_rest'."
-else
-  echo "jikan_rest is healthy."
+  echo "jikan_rest did not report healthy yet — check 'docker compose logs jikan_rest'"
+  echo "and 'docker compose logs jikan_postgres' if the API never started."
+  exit 1
 fi
+echo "jikan_rest is healthy."
+
+# ---------------------------------------------------------------------------
+# 9. Apply indexes (replaces the index half of mongo-init.js)
+# ---------------------------------------------------------------------------
+echo
+echo "Creating MongoDB indexes via FerretDB..."
+docker run --rm --network jikan_internal \
+  -v "$PWD/jikan-indexes.js:/idx.js:ro" \
+  docker.io/mongo:6.0 \
+  mongosh "mongodb://jikan:$(cat secrets/db_password.txt)@jikan_ferretdb:27017/jikan?authSource=admin" /idx.js
 
 # ---------------------------------------------------------------------------
 # 10. Kick off initial seeding in the background (producers alone scrapes
@@ -364,6 +429,11 @@ echo "   JIKAN_API_BASE=http://jikan_rest:8080/v4"
 echo
 echo " aiometadata's compose service must also join the '$NET_NAME'"
 echo " network for that hostname to resolve."
+echo
+echo " Storage is FerretDB 2.7 on PostgreSQL 15 (ghcr.io/ferretdb/"
+echo " postgres-documentdb). Inspect it with:"
+echo "   docker exec -it jikan_ferretdb /ferretdb --help"
+echo "   docker exec -it jikan_postgres psql -U jikan -d postgres"
 echo
 echo " Initial seeding (genres/producers/season/schedule) is running in the"
 echo " background. Check progress with:"
