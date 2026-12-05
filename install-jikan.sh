@@ -399,7 +399,10 @@ echo "jikan_rest is healthy."
 # ---------------------------------------------------------------------------
 echo
 echo "Creating MongoDB indexes via FerretDB..."
-docker run --rm --network jikan_internal \
+
+# Compose prefixes network names with the project name; look it up instead.
+JIKAN_DB_NET="$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}' jikan_ferretdb)"
+docker run --rm --network "$JIKAN_DB_NET" \
   -v "$PWD/jikan-indexes.js:/idx.js:ro" \
   docker.io/mongo:6.0 \
   mongosh "mongodb://jikan:$(cat secrets/db_password.txt)@jikan_ferretdb:27017/jikan?authSource=admin" /idx.js
