@@ -73,7 +73,9 @@ gen_secret() {
 }
 
 gen_secret "db_username.txt" "jikan"
+gen_secret "db_app_username.txt" "jikanapp"
 [ -f secrets/db_password.txt ]       || openssl rand -hex 24 | tr -d '\n' > secrets/db_password.txt
+[ -f secrets/db_app_password.txt ]   || openssl rand -hex 24 | tr -d '\n' > secrets/db_app_password.txt
 [ -f secrets/redis_password.txt ]    || openssl rand -hex 24 | tr -d '\n' > secrets/redis_password.txt
 [ -f secrets/typesense_api_key.txt ] || openssl rand -hex 24 | tr -d '\n' > secrets/typesense_api_key.txt
 
@@ -89,8 +91,9 @@ done
 printf 'FERRETDB_POSTGRESQL_URL=postgres://jikan:%s@jikan_postgres:5432/postgres\n' \
   "$(cat secrets/db_password.txt)" > secrets/ferretdb.env
 
-chown 10001:10001 secrets/*.txt
-chmod 400 secrets/*.txt
+chmod 700 secrets
+chmod 644 secrets/*.txt        # bind-mounted; jikan_rest reads as uid 10001
+chmod 600 secrets/ferretdb.env # read by compose on the host only
 
 # ---------------------------------------------------------------------------
 # 3. Write RepositoryQuery.php (RoadRunner memoised-builder patch)
@@ -235,6 +238,8 @@ cat > compose.yaml << EOF
 secrets:
   jikan_db_username:       { file: ./secrets/db_username.txt }
   jikan_db_password:       { file: ./secrets/db_password.txt }
+  jikan_db_app_username:   { file: ./secrets/db_app_username.txt }
+  jikan_db_app_password:   { file: ./secrets/db_app_password.txt }
   jikan_redis_password:    { file: ./secrets/redis_password.txt }
   jikan_typesense_api_key: { file: ./secrets/typesense_api_key.txt }
 
@@ -255,7 +260,7 @@ services:
     user: "10001:10001"
     restart: unless-stopped
     env_file: [ .env.compose ]
-    secrets: [ jikan_db_username, jikan_db_password, jikan_redis_password, jikan_typesense_api_key ]
+    secrets: [ jikan_db_app_username, jikan_db_app_password, jikan_redis_password, jikan_typesense_api_key ]
     networks: [ jikan_internal, shared ]
     expose: [ 8080 ]
     healthcheck:
@@ -394,34 +399,57 @@ fi
 echo "jikan_rest is healthy."
 
 # ---------------------------------------------------------------------------
-# 9. Apply indexes (replaces the index half of mongo-init.js)
+# 9. Provision the FerretDB application user, then apply indexes
+#
+#    POSTGRES_USER's role carries Postgres's 16-byte SCRAM salt, which the
+#    MongoDB PHP driver rejects ("invalid salt length of 16"). A user created
+#    through DocumentDB gets a 28-byte salt and authenticates correctly.
 # ---------------------------------------------------------------------------
 echo
-echo "Creating MongoDB indexes via FerretDB..."
-
-# Compose prefixes network names with the project name; look it up instead.
 JIKAN_DB_NET="$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}' jikan_ferretdb)"
 ADMIN_PW="$(cat secrets/db_password.txt)"
-APP_PW="$(openssl rand -hex 24)"
+APP_USER="$(cat secrets/db_app_username.txt)"
+APP_PW="$(cat secrets/db_app_password.txt)"
 
+echo "Provisioning FerretDB application user..."
 cat > /tmp/create-user.js <<EOF
-db.getSiblingDB("jikan").createUser({
-  user: "jikanapp",
-  pwd: "$APP_PW",
-  roles: [
-    { role: "clusterAdmin", db: "admin" },
-    { role: "readWriteAnyDatabase", db: "admin" }
-  ]
-})
+const d = db.getSiblingDB("jikan");
+const user = "$APP_USER", pwd = "$APP_PW";
+try {
+  d.createUser({
+    user: user,
+    pwd: pwd,
+    roles: [
+      { role: "clusterAdmin", db: "admin" },
+      { role: "readWriteAnyDatabase", db: "admin" }
+    ]
+  });
+  print("created user " + user);
+} catch (e) {
+  // Re-run: keep the stored password authoritative instead of rotating it.
+  d.updateUser(user, { pwd: pwd });
+  print("user " + user + " already exists; password resynced from secrets/");
+}
 EOF
 
 docker run --rm --network "$JIKAN_DB_NET" -v /tmp/create-user.js:/c.js:ro \
   docker.io/mongo:6.0 \
   mongosh "mongodb://jikan:$ADMIN_PW@jikan_ferretdb:27017/admin?authSource=admin" --quiet /c.js
 
-printf '%s' 'jikanapp' > secrets/db_app_username.txt
-printf '%s' "$APP_PW"   > secrets/db_app_password.txt
-chmod 644 secrets/db_app_username.txt secrets/db_app_password.txt
+echo "Creating MongoDB indexes via FerretDB..."
+docker run --rm --network "$JIKAN_DB_NET" -v "$PWD/jikan-indexes.js:/idx.js:ro" \
+  docker.io/mongo:6.0 \
+  mongosh "mongodb://$APP_USER:$APP_PW@jikan_ferretdb:27017/jikan?authSource=admin" /idx.js
+
+# Verify with the PHP driver, not mongosh: mongosh tolerates the bad salt and
+# is what masked the original failure.
+echo "Verifying database access from jikan_rest..."
+code="$(docker exec jikan_rest curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v4/producers/441)" || code=000
+if [ "$code" != "200" ]; then
+  echo "API returned $code — check 'docker compose logs jikan_rest'."
+  exit 1
+fi
+echo "Database access verified."
 
 # ---------------------------------------------------------------------------
 # 10. Kick off initial seeding in the background (producers alone scrapes
